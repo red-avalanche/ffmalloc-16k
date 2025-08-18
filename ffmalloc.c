@@ -100,22 +100,22 @@ typedef unsigned char byte;
 #define POOL_SIZE (ONE64 << POOL_SIZE_BITS)
 
 // The size of a single page of memory from the OS
-#define PAGE_SIZE UINT64_C(4096)
+#define PAGE_SIZE UINT64_C(16384)
 
 // Half of an OS memory page
-#define HALF_PAGE UINT64_C(2048)
+#define HALF_PAGE UINT64_C(8192)
 
 // The number of pages to assign from a pool to a thread cache
 // when a thread cache is out of free pages. Must be an integral
 // divisor of (POOL_SIZE / PAGE_SIZE)
-#define PAGES_PER_REFILL 128
+#define PAGES_PER_REFILL 32
 
 // The minimum number of consecutive pages ready to return to the
 // OS required before calling munmap/VirtualFree. Higher values
 // help mitigate against VMA growth on Linux and reduce expensive
 // system calls on either OS at the cost of holding onto unneeded
 // pages longer than strictly necessary.
-#define MIN_PAGES_TO_FREE 8
+#define MIN_PAGES_TO_FREE 3
 
 // The maximum number of arenas allowed to exist at the same time
 #define MAX_ARENAS 256
@@ -176,11 +176,11 @@ typedef unsigned char byte;
 
 // The number of small allocation bins in a thread cache when using 8-byte 
 // alignment
-#define BIN_COUNT 45
+#define BIN_COUNT 79
 
 // Used by init_tcache to indicate the inflection point between evenly spaced
 // bins and bins spaced by maximum packing
-#define BIN_INFLECTION 19
+#define BIN_INFLECTION 5
 
 // Rounds requested allocation size up to the next multiple of 8
 #define ALIGN_SIZE(SIZE) ((SIZE + SEVEN64) & ~SEVEN64)
@@ -189,7 +189,7 @@ typedef unsigned char byte;
 // every 8 bytes. Above 208, bins are unevenly spaced based on the maximal size
 // that divides into PAGE_SIZE for a given number of slots then rounded down to 
 // the nearest multiple of 8
-#define GET_BIN(SIZE) (SIZE <= 208 ? BIN_COUNT - (SIZE >> 3) : PAGE_SIZE / SIZE)
+#define GET_BIN(SIZE) (SIZE <= 592 ? BIN_COUNT - (SIZE >> 3) : PAGE_SIZE / SIZE)
 
 #else
 // Defines the minimum alignment
@@ -197,11 +197,11 @@ typedef unsigned char byte;
 
 // The number of small allocation bins in a thread cache when using 16-byte
 // alignment
-#define BIN_COUNT 32
+#define BIN_COUNT 54
 
 // Used by init_tcache to indicate the inflection point between evenly spaced
 // bins and bins spaced by maximum packing
-#define BIN_INFLECTION 13
+#define BIN_INFLECTION 21
 
 // Rounds requested allocation size up to the next multiple of 16
 #define ALIGN_SIZE(SIZE) (SIZE <= 8 ? 8 : ((SIZE + FIFTEEN64) & ~FIFTEEN64))
@@ -211,11 +211,12 @@ typedef unsigned char byte;
 // bins are every 16 bytes. Above 304, bins are unevenly spaced based on the 
 // maximal size that divides into PAGE_SIZE for a given number of slots then 
 // rounded down to the nearest multiple of 16
-#define GET_BIN(SIZE) (SIZE <= 8 ? 0 : SIZE <= 304 ? BIN_COUNT - (SIZE >> 4) : PAGE_SIZE / SIZE)
+#define GET_BIN(SIZE) (SIZE <= 8 ? 0 : SIZE <= 816 ? BIN_COUNT - (SIZE >> 4) : PAGE_SIZE / SIZE)
 #endif
 
 #define ALIGN_TO(VALUE, ALIGNMENT) ((VALUE + (ALIGNMENT - 1)) & ~(ALIGNMENT - 1))
 
+#define BITMAP_SINGLE_THRESHOLD (PAGE_SIZE / 64)
 
 /*** OS Intrinsic Translation Macros ***/
 
@@ -807,7 +808,8 @@ static void* ffmetadata_alloc(size_t size) {
 	// Making the assumption that the radix leaf nodes are the only metadata
 	// structures that are bigger than a page. If that changes then we'll be
 	// in a bit of a bind here. But for now, go with it
-	size_t binID = size >=4096 ? 255 : (size >> 4) - 1;
+	size_t binID = size >= PAGE_SIZE ? 255 :
+		((size >> 4) - 1 > 254 ? 255 : (size >> 4) - 1);
 
 	byte* allocation;
 
@@ -854,7 +856,8 @@ static void* ffmetadata_alloc(size_t size) {
 static void ffmetadata_free(void* ptr, size_t size) {
 	// Ensure 16 byte alignment to find right bin
 	size = ALIGN_TO(size, UINT64_C(16));
-	size_t binID = size >= 4096 ? 255 : (size >> 4) - 1;
+	size_t binID = size >= PAGE_SIZE ? 255 :
+		((size >> 4) - 1 > 254 ? 255 : (size >> 4) - 1);
 
 	if (ptr > (void*)metadataFree || ptr < (void*)metadataPool) {
 		abort();
@@ -1532,7 +1535,7 @@ static void destroy_pool(struct pagepool_t* pool) {
 		byte* lastPage = pool->nextFreePage < pool->end ? pool->nextFreePage : pool->end;
 		for(size_t i = 0; i < (lastPage - pool->start) / PAGE_SIZE; i++) {
 			size_t allocSize = pool->tracking.pageMaps[i].allocSize & ~SEVEN64;
-			if(allocSize > 0 && allocSize < 64) {
+			if(allocSize > 0 && allocSize < BITMAP_SINGLE_THRESHOLD) {
 				size_t bitmapCount = ((PAGE_SIZE / allocSize) & SIXTYTHREE64) != 0 ?
 					((PAGE_SIZE / allocSize) >> 6) + 1 : ((PAGE_SIZE / allocSize) >> 6);
 				ffmetadata_free(pool->tracking.pageMaps[i].bitmap.array, bitmapCount * 8);
@@ -1616,7 +1619,7 @@ static int64_t find_small_ptr(const byte* ptr, const struct pagepool_t* pool, st
 	}
 	
 	// Is the pointer actually allocated?
-	if (page->allocSize < 64) {
+	if (page->allocSize < BITMAP_SINGLE_THRESHOLD) {
 		uint64_t array = index >> 6;
 		uint64_t pos = index - (array << 6);
 		if (!(page->bitmap.array[array] & (ONE64 << pos))) {
@@ -2120,7 +2123,7 @@ static inline void free_small_ptr(struct pagepool_t* pool, struct pagemap_t* pag
 #ifdef FF_PROFILE
 	FFAtomicSub(pool->arena->profile.currentBytesAllocated, (pageMap->allocSize & ~SEVEN64));
 #endif
-	if (pageMap->allocSize < 64) {
+	if (pageMap->allocSize < BITMAP_SINGLE_THRESHOLD) {
 		// Find the right bitmap and location
 		size_t array = (index >> 6);
 		size_t pos = index - (array << 6);
@@ -3259,7 +3262,7 @@ static void print_current_usage() {
 											size_t allocSize = (pool->tracking.pageMaps[x].allocSize & ~SEVEN64);
 											size_t maxAlloc = PAGE_SIZE / allocSize;
 											smallPageWaste += PAGE_SIZE - (maxAlloc * allocSize);
-											if (allocSize >= 64) {
+											if (allocSize >= BITMAP_SINGLE_THRESHOLD) {
 												size_t count = FFPOPCOUNT64(pool->tracking.pageMaps[x].bitmap.single);
 												smallFreeOnInUsePage += ((maxAlloc - count) * allocSize);
 												if(count == 0) {
@@ -3348,7 +3351,7 @@ static void print_current_usage() {
 		if (stat) {
 			fscanf(stat, "%lu ", &currentOSReported);
 			fclose(stat);
-			currentOSReported *= 4096;
+			currentOSReported *= 16384;
 		}
 		char* fmtString = "%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld\n";
 #endif
